@@ -1,5 +1,9 @@
+use std::sync::{Arc, Mutex};
+
 use crate::{
-    devices::virtio::virtio::VirtioDevice,
+    devices::virtio::virtio::{VirtioDevice, VirtioGuestMemoryHandle, VirtioQueue},
+    irq::handler::{IRQCommand, IRQHandler},
+    machine_config::memory_region::GuestMemoryHandle,
     pci::{config_instance::ConfigInstance, device::PCIDevice},
 };
 
@@ -13,6 +17,20 @@ pub struct PCITransport {
     device: Box<dyn VirtioDevice + Send>,
     bar0: u64,      // raw register contents
     bar0_base: u64, // decoded base address
+    queues: Vec<VirtioQueue>,
+    queue_sel: u16,
+
+    device_features_sel: u32,
+    driver_features_sel: u32,
+    driver_features: u64,
+    device_status: u8,
+
+    config_generation: u8,
+    interrupt_status: u8,
+
+    irq_handler: Option<Arc<Mutex<IRQHandler>>>,
+    irq_sel: u32,
+    guest_memory: Option<VirtioGuestMemoryHandle>,
 }
 
 impl PCITransport {
@@ -25,7 +43,7 @@ impl PCITransport {
             false,
         ); // Device type
         config.add_config_region(vec![0x0, 0x0], 0x04, true); // Command
-        config.add_config_region(vec![0x0, 0x0], 0x06, true); // Status
+        config.add_config_region(vec![0x10, 0x0], 0x06, true); // Status
         config.add_config_region(vec![0x01], 0x08, false); // Revision
         config.add_config_region(vec![0x0], 0x09, false); // Prog IF
         config.add_config_region(
@@ -55,11 +73,60 @@ impl PCITransport {
         config.add_config_region(vec![0x40], 0x34, false); // Cap pointer
         config.add_config_region(vec![0x01], 0x3D, false); // Interrupt pin
 
+        // Capabilities
+        // each one structured as (cap_id, pointer_to_next_cap)
+        // COMMON_CFG @0x40 (type=1), NOTIFY_CFG @0x50 (type=2), ISR @0x64 (type=3), DEVICE_CFG @0x74 (type=4)
+        config.add_config_region(
+            vec![
+                0x09, 0x50, 16, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+                0x00, 0x00,
+            ],
+            0x40,
+            false,
+        ); // common: bar0 off=0x0000 len=0x1000
+        config.add_config_region(
+            vec![
+                0x09, 0x64, 20, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10,
+                0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            ],
+            0x50,
+            false,
+        ); // notify: off=0x1000 len=0x1000 mult=1
+        config.add_config_region(
+            vec![
+                0x09, 0x74, 16, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x01, 0x00,
+                0x00, 0x00,
+            ],
+            0x64,
+            false,
+        ); // isr: off=0x2000 len=1
+        config.add_config_region(
+            vec![
+                0x09, 0x00, 16, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x10,
+                0x00, 0x00,
+            ],
+            0x74,
+            false,
+        ); // device: off=0x3000 len=0x1000 (or actual cfg size)
+
         Self {
             config,
             device,
             bar0: 0,
             bar0_base: 0,
+            queue_sel: 0,
+            queues: vec![VirtioQueue::new(); queue_num],
+            device_features_sel: 0,
+            driver_features_sel: 0,
+            driver_features: 0,
+            device_status: 0,
+
+            config_generation: 0,
+            interrupt_status: 0,
+
+            irq_handler: None,
+            irq_sel,
+            guest_memory: None,
         }
     }
 
